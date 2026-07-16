@@ -1,0 +1,210 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Gatekeeper - an always-on night agent with a human approval gate.
+  EventBridge Scheduler wakes a Lambda every night; the agent gathers signals,
+  drafts a morning digest with Amazon Bedrock, and queues publishing behind a
+  human approval link delivered via Amazon SNS.
+
+Parameters:
+  ArtifactBucket:
+    Type: String
+  ArtifactKey:
+    Type: String
+  NotifyEmail:
+    Type: String
+  ModelId:
+    Type: String
+    Default: us.anthropic.claude-sonnet-4-6
+  BedrockRegion:
+    Type: String
+    Default: us-east-1
+
+Resources:
+  ApprovalsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: gatekeeper-approvals
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  ReportTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: gatekeeper-reports
+
+  ReportSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ReportTopic
+      Protocol: email
+      Endpoint: !Ref NotifyEmail
+
+  ApproveRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: approvals-table
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt ApprovalsTable.Arn
+
+  ApproveFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: gatekeeper-approve
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: approve.handler
+      Timeout: 30
+      MemorySize: 256
+      Role: !GetAtt ApproveRole.Arn
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref ArtifactKey
+      Environment:
+        Variables:
+          APPROVALS_TABLE: !Ref ApprovalsTable
+
+  ApproveUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt ApproveFunction.Arn
+      AuthType: NONE
+
+  ApproveUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApproveFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  # Since Oct 2025, public Function URLs also require lambda:InvokeFunction
+  # (restricted to URL invocations via the InvokedViaFunctionUrl condition)
+  ApproveInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApproveFunction
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+  NightRunRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: night-run
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt ApprovalsTable.Arn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref ReportTopic
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: "*"
+
+  NightRunFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: gatekeeper-night-run
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: night_run.handler
+      Timeout: 600
+      MemorySize: 1024
+      Role: !GetAtt NightRunRole.Arn
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref ArtifactKey
+      Environment:
+        Variables:
+          APPROVALS_TABLE: !Ref ApprovalsTable
+          REPORT_TOPIC_ARN: !Ref ReportTopic
+          MODEL_ID: !Ref ModelId
+          BEDROCK_REGION: !Ref BedrockRegion
+          APPROVE_BASE_URL: !GetAtt ApproveUrl.FunctionUrl
+          WATCHED_APPS: >-
+            [{"name":"wallet-agent","url":"https://wallet-agent.vercel.app"},
+             {"name":"ai-debate-battle","url":"https://ai-debate-battle-six.vercel.app"},
+             {"name":"dropzero (dsql)","url":"https://dsql-drop-app.vercel.app"},
+             {"name":"diagram-ai","url":"https://diagram-ai-app.vercel.app"},
+             {"name":"marp-ai","url":"https://marp-ai-app.vercel.app"},
+             {"name":"ai-hype-checker","url":"https://ai-hype-checker.vercel.app"},
+             {"name":"nico-comment","url":"https://nico-comment-app.vercel.app"},
+             {"name":"line-chat","url":"https://line-chat-app-nine.vercel.app"},
+             {"name":"fridge-ai","url":"https://fridge-ai-app.vercel.app"},
+             {"name":"ai-text-checker","url":"https://ai-text-checker-pi.vercel.app"},
+             {"name":"minecraft-ai","url":"https://minecraft-ai-lovat.vercel.app"},
+             {"name":"portal-site","url":"https://portal-site-self.vercel.app"}]
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: invoke-night-run
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt NightRunFunction.Arn
+
+  NightSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: gatekeeper-night-run
+      Description: Wake Gatekeeper at 03:00 JST every night
+      ScheduleExpression: cron(0 3 * * ? *)
+      ScheduleExpressionTimezone: Asia/Tokyo
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      State: ENABLED
+      Target:
+        Arn: !GetAtt NightRunFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+
+Outputs:
+  ApproveFunctionUrl:
+    Value: !GetAtt ApproveUrl.FunctionUrl
+  NightRunFunctionName:
+    Value: !Ref NightRunFunction
+  ReportTopicArn:
+    Value: !Ref ReportTopic
