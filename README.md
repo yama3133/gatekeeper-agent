@@ -17,6 +17,8 @@ public.
 
 ## Architecture
 
+![Architecture](docs/architecture.png)
+
 ```mermaid
 flowchart LR
     S[EventBridge Scheduler<br/>cron 03:00 JST] --> N[Lambda: night-run<br/>Strands agent]
